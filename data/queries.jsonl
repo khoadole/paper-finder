@@ -1,0 +1,30 @@
+{"id": "q01", "type": "semantic", "query": "LLM agents that search the scientific literature and follow citation graphs to find related papers"}
+{"id": "q02", "type": "semantic", "query": "dense retrieval for scientific papers trained without labeled relevance data"}
+{"id": "q03", "type": "semantic", "query": "methods for detecting fabricated or hallucinated citations in LLM-generated text"}
+{"id": "q04", "type": "semantic", "query": "statistical methods to estimate how many relevant documents remain unfound in systematic review screening"}
+{"id": "q05", "type": "semantic", "query": "benchmarks for retrieval-augmented generation on scientific question answering"}
+{"id": "q06", "type": "semantic", "query": "reinforcement learning to train language models to call a search engine"}
+{"id": "q07", "type": "semantic", "query": "query expansion with large language models for document retrieval"}
+{"id": "q08", "type": "semantic", "query": "citation recommendation with graph neural networks"}
+{"id": "q09", "type": "semantic", "query": "listwise or pairwise prompting of LLMs to rerank retrieved documents"}
+{"id": "q10", "type": "semantic", "query": "studies comparing BM25 and dense retrievers on out-of-domain retrieval benchmarks"}
+{"id": "q11", "type": "multi-constraint", "query": "papers from 2024 or later measuring how well LLM-as-a-judge relevance labels agree with human annotators"}
+{"id": "q12", "type": "multi-constraint", "query": "vision-language models for scientific chart question answering, evaluated on a chart QA benchmark, published after 2023"}
+{"id": "q13", "type": "multi-constraint", "query": "stopping rules for technology-assisted review that come with a recall guarantee"}
+{"id": "q14", "type": "multi-constraint", "query": "multilingual dense retrieval for low-resource languages that includes Vietnamese"}
+{"id": "q15", "type": "multi-constraint", "query": "efficient long-context transformers applied to summarizing scientific papers"}
+{"id": "q16", "type": "metadata", "query": "papers by Percy Liang on retrieval-augmented language models"}
+{"id": "q17", "type": "metadata", "query": "ACL 2024 papers on literature search or paper recommendation agents"}
+{"id": "q18", "type": "metadata", "query": "papers from the Allen Institute for AI (Ai2) on agents for scientific literature"}
+{"id": "q19", "type": "metadata", "query": "highly cited 2020 papers on dense passage retrieval for open-domain question answering"}
+{"id": "q20", "type": "metadata", "query": "SIGIR 2023 papers on query performance prediction"}
+{"id": "q21", "type": "metadata", "query": "papers by Kyle Lo on processing scientific documents"}
+{"id": "q22", "type": "navigational", "query": "the paper that introduced Reciprocal Rank Fusion for combining rankings"}
+{"id": "q23", "type": "navigational", "query": "Dense Passage Retrieval for open-domain question answering by Karpukhin et al."}
+{"id": "q24", "type": "navigational", "query": "PaSa, the LLM agent for comprehensive academic paper search"}
+{"id": "q25", "type": "navigational", "query": "ColBERT: efficient passage search with late interaction over BERT"}
+{"id": "q26", "type": "recent", "query": "2025 deep research agents that write literature reviews with citations"}
+{"id": "q27", "type": "recent", "query": "benchmarks for agentic search or deep research released in 2025"}
+{"id": "q28", "type": "recent", "query": "test-time compute scaling for retrieval or search agents"}
+{"id": "q29", "type": "recent", "query": "evaluating LLM tool use through the Model Context Protocol"}
+{"id": "q30", "type": "recent", "query": "LLM agents that automate screening in systematic literature reviews"}
