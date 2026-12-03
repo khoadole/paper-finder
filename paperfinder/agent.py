@@ -1,0 +1,394 @@
+"""The paper-finding agent: a LangGraph state machine over search tools and an LLM judge.
+
+    analyze → search → prerank → judge → expand → judge_expansion → rank
+
+Design choices, each informed by reading Ai2 Find Papers (docs: notes-find-papers):
+- Separate query styles per engine: short keyword queries for keyword engines (Semantic
+  Scholar search, OpenAlex search, arXiv), full sentences for semantic engines (Semantic
+  Scholar snippet search, OpenAlex semantic search). A long sentence returns nothing from a
+  keyword engine; Find Papers' fast mode sends a single query.
+- Several independent sources (Semantic Scholar, OpenAlex, arXiv) instead of one, and no
+  forced field-of-study filter.
+- Relevance is judged per weighted criterion (perfect / somewhat / not), comparable to Find
+  Papers, but each evidence quote is verified against the paper's real text; unverifiable
+  quotes are dropped.
+- Citation expansion is seeded by papers the judge rated highly relevant.
+Every step is bounded (query counts, candidates judged, expansion seeds), so cost per query
+is bounded.
+"""
+
+import asyncio
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Literal, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, Field
+
+from paperfinder.llm import LLM
+from paperfinder.models import Paper, normalize_title
+from paperfinder.sources import Sources
+
+log = logging.getLogger(__name__)
+
+# Budgets: they bound cost (LLM calls) and latency per query.
+RESULTS_PER_SEARCH = 40
+JUDGE_INITIAL = 40
+JUDGE_EXPANSION = 20
+JUDGE_BATCH = 8
+EXPANSION_SEEDS = 5
+EXPANSION_PER_SEED = 40
+RRF_K = 60
+ABSTRACT_CHARS = 1200
+SNIPPET_CHARS = 300
+
+Label = Literal["perfect", "somewhat", "not"]
+LABEL_POINTS: dict[str, float] = {"perfect": 1.0, "somewhat": 1 / 3, "not": 0.0}
+RELEVANT_SCORE = 0.25  # above this a paper is returned (Find Papers: level >= 1)
+HIGHLY_RELEVANT_SCORE = 0.67  # used to pick citation-expansion seeds
+
+
+# --- LLM output schemas -----------------------------------------------------------------------
+
+
+class Criterion(BaseModel):
+    name: str = Field(description="Short name, e.g. 'Clustering-based attention'.")
+    description: str = Field(description="What a paper must show to satisfy it.")
+    weight: float = Field(ge=0, le=1)
+
+
+class QueryAnalysis(BaseModel):
+    query_type: Literal["semantic", "specific", "metadata"]
+    title: str | None = Field(None, description="Title or name of the one paper sought, if any.")
+    criteria: list[Criterion] = Field(min_length=1, max_length=4)
+    keyword_queries: list[str] = Field(min_length=1, max_length=4)
+    semantic_queries: list[str] = Field(min_length=1, max_length=3)
+    year_from: int | None = None
+    year_to: int | None = None
+    authors: list[str] = Field(default_factory=list)
+    venue: str | None = None
+
+
+class CriterionJudgement(BaseModel):
+    name: str
+    label: Label
+    evidence: str | None = Field(None, description="Exact quote from the paper text, <= 25 words.")
+
+
+class PaperJudgement(BaseModel):
+    index: int
+    criteria: list[CriterionJudgement]
+    summary: str = Field(description="One sentence: why the paper is or is not relevant.")
+
+
+class JudgementBatch(BaseModel):
+    judgements: list[PaperJudgement]
+
+
+ANALYZE_SYSTEM = """\
+You plan a literature search. Given a description of the papers a researcher wants, return:
+- query_type: "specific" if they want one known paper (by title or name), "metadata" if the
+  request is mainly about authors, venues or years, otherwise "semantic".
+- title: for "specific", the paper's title or common name.
+- criteria: 1-4 criteria a paper must satisfy, with weights summing to 1. Keep the relations
+  between concepts (e.g. "X applied to Y" is one criterion, not two).
+- keyword_queries: 2-4 short keyword queries (3-6 words, no stop words) for keyword search
+  engines, covering synonyms and alternative phrasings.
+- semantic_queries: 1-3 full-sentence paraphrases of the information need for semantic search.
+- year_from / year_to, authors, venue: only when the request states them explicitly.
+"""
+
+JUDGE_SYSTEM = """\
+You judge whether research papers match a search request, criterion by criterion.
+For each paper and each criterion, label:
+- "perfect": the paper clearly satisfies the criterion;
+- "somewhat": partly, indirectly, or only as a minor aspect;
+- "not": it does not.
+For "perfect" and "somewhat", give evidence: an EXACT quote (at most 25 words) copied from the
+paper text shown. Never paraphrase in the evidence field. Use the paper text only.
+Return one judgement per paper, using the paper's index.
+"""
+
+
+# --- State ------------------------------------------------------------------------------------
+
+
+@dataclass
+class Judged:
+    paper: Paper
+    score: float
+    labels: dict[str, Label]
+    evidence: dict[str, str]  # criterion -> verified quote
+    summary: str
+    unverified_quotes: int = 0
+
+
+class AgentState(TypedDict, total=False):
+    query: str
+    analysis: QueryAnalysis
+    candidates: list[Paper]  # merged, in pre-rank order
+    judged: dict[str, Judged]  # by Paper.key
+    expansion: list[Paper]
+    results: list[Judged]
+    trace: list[str]  # human-readable log of what the agent did
+
+
+@dataclass
+class AgentDeps:
+    sources: Sources
+    llm: LLM
+    trace_events: list[str] = field(default_factory=list)
+
+
+# --- Graph ------------------------------------------------------------------------------------
+
+
+def build_graph(deps: AgentDeps):  # type: ignore[no-untyped-def]
+    """Compile the agent graph. `deps` holds the tools; the graph holds the control flow."""
+
+    async def analyze(state: AgentState) -> AgentState:
+        analysis = await deps.llm.structured(
+            "analyze", ANALYZE_SYSTEM, f"Request: {state['query']}", QueryAnalysis
+        )
+        total = sum(c.weight for c in analysis.criteria) or 1.0
+        for c in analysis.criteria:
+            c.weight = c.weight / total
+        return {"analysis": analysis, "trace": [_describe_analysis(analysis)]}
+
+    async def search(state: AgentState) -> AgentState:
+        a = state["analysis"]
+        year = _year_range(a)
+        keyword_queries = list(a.keyword_queries)
+        if a.title:
+            keyword_queries.insert(0, a.title)
+        tasks = []
+        for q in keyword_queries:
+            tasks += [
+                deps.sources.s2_search(q, RESULTS_PER_SEARCH, year),
+                deps.sources.openalex_search(q, RESULTS_PER_SEARCH, year=year),
+                deps.sources.arxiv_search(q, 20),
+            ]
+        for q in a.semantic_queries:
+            tasks += [
+                deps.sources.s2_snippet_search(q, RESULTS_PER_SEARCH * 2),
+                deps.sources.openalex_search(q, RESULTS_PER_SEARCH, semantic=True, year=year),
+            ]
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        ranked_lists = [r for r in outcomes if isinstance(r, list)]
+        failures = [r for r in outcomes if isinstance(r, BaseException)]
+        for f in failures:
+            log.warning("search tool failed: %s", f)
+        candidates = rrf_merge(ranked_lists)
+        candidates = apply_metadata_filters(candidates, a)
+        return {
+            "candidates": candidates,
+            "trace": [
+                f"searched {len(tasks)} queries across 5 tools "
+                f"({len(failures)} failed); {len(candidates)} unique candidates"
+            ],
+        }
+
+    async def judge(state: AgentState) -> AgentState:
+        judged = await judge_papers(deps.llm, state, state["candidates"][:JUDGE_INITIAL])
+        return {"judged": judged, "trace": [f"judged {len(judged)} top candidates"]}
+
+    async def expand(state: AgentState) -> AgentState:
+        judged = state["judged"]
+        seeds = [
+            j.paper
+            for j in sorted(judged.values(), key=lambda j: -j.score)
+            if j.score >= HIGHLY_RELEVANT_SCORE and _s2_ref(j.paper)
+        ][:EXPANSION_SEEDS]
+        if not seeds:
+            return {
+                "expansion": [],
+                "trace": ["no highly relevant seed: skipped citation expansion"],
+            }
+        tasks = [
+            deps.sources.s2_citations(_s2_ref(p), direction, EXPANSION_PER_SEED)  # type: ignore[arg-type]
+            for p in seeds
+            for direction in ("references", "citations")
+        ]
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        lists = [r for r in outcomes if isinstance(r, list)]
+        seen = identity_keys(state["candidates"]) | identity_keys(
+            [j.paper for j in judged.values()]
+        )
+        # Papers linked to several seeds rank first (a co-citation signal), via the fusion.
+        new = [p for p in rrf_merge(lists) if not already_seen(p, seen)]
+        new = apply_metadata_filters(new, state["analysis"])
+        return {
+            "expansion": new,
+            "trace": [f"followed citations of {len(seeds)} seed papers; {len(new)} new candidates"],
+        }
+
+    async def judge_expansion(state: AgentState) -> AgentState:
+        extra = await judge_papers(deps.llm, state, state["expansion"][:JUDGE_EXPANSION])
+        return {
+            "judged": {**state["judged"], **extra},
+            "trace": [f"judged {len(extra)} citation-expansion candidates"],
+        }
+
+    async def rank(state: AgentState) -> AgentState:
+        results = sorted(
+            (j for j in state["judged"].values() if j.score > RELEVANT_SCORE),
+            key=lambda j: (-j.score, -(j.paper.citation_count or 0)),
+        )
+        return {"results": results, "trace": [f"{len(results)} papers judged relevant"]}
+
+    graph = StateGraph(AgentState)
+    for name, node in [
+        ("analyze", analyze),
+        ("search", search),
+        ("judge", judge),
+        ("expand", expand),
+        ("judge_expansion", judge_expansion),
+        ("rank", rank),
+    ]:
+        graph.add_node(name, node)
+    graph.add_edge(START, "analyze")
+    graph.add_edge("analyze", "search")
+    graph.add_edge("search", "judge")
+    graph.add_edge("judge", "expand")
+    graph.add_edge("expand", "judge_expansion")
+    graph.add_edge("judge_expansion", "rank")
+    graph.add_edge("rank", END)
+    return graph.compile()
+
+
+# --- Steps, kept as plain functions so they can be unit-tested --------------------------------
+
+
+def rrf_merge(ranked_lists: list[list[Paper]]) -> list[Paper]:
+    """Fuse ranked lists with Reciprocal Rank Fusion, merging the same paper across lists.
+
+    A paper is matched by its identity key (DOI / arXiv ID) or by its normalized title, since
+    one source may know the DOI and another only the title. Fused score: sum of 1/(k + rank)
+    over the lists that contain the paper (Cormack et al., 2009).
+    """
+    canonical: dict[str, Paper] = {}
+    alias: dict[str, str] = {}  # identity key or title key -> canonical key
+    scores: dict[str, float] = {}
+    for ranked in ranked_lists:
+        seen_in_list: set[str] = set()
+        for rank, paper in enumerate(ranked, start=1):
+            title_key = "title:" + normalize_title(paper.title)
+            ckey = alias.get(paper.key) or alias.get(title_key)
+            if ckey is None:
+                ckey = paper.key
+                canonical[ckey] = paper
+            else:
+                canonical[ckey].merge(paper)
+            alias[paper.key] = alias[title_key] = ckey
+            if ckey not in seen_in_list:
+                seen_in_list.add(ckey)
+                scores[ckey] = scores.get(ckey, 0.0) + 1.0 / (RRF_K + rank)
+    return [canonical[k] for k in sorted(canonical, key=lambda k: -scores[k])]
+
+
+def already_seen(paper: Paper, keys: set[str]) -> bool:
+    return paper.key in keys or "title:" + normalize_title(paper.title) in keys
+
+
+def identity_keys(papers: list[Paper]) -> set[str]:
+    return {p.key for p in papers} | {"title:" + normalize_title(p.title) for p in papers}
+
+
+def apply_metadata_filters(papers: list[Paper], a: QueryAnalysis) -> list[Paper]:
+    """Hard filters for explicit year and author constraints (soft venue match is left to the
+    judge, because venue names vary too much across sources)."""
+    out = []
+    for p in papers:
+        if p.year is not None:
+            if a.year_from and p.year < a.year_from:
+                continue
+            if a.year_to and p.year > a.year_to:
+                continue
+        if a.authors and not _has_author(p, a.authors):
+            continue
+        out.append(p)
+    return out
+
+
+async def judge_papers(llm: LLM, state: AgentState, papers: list[Paper]) -> dict[str, Judged]:
+    criteria = state["analysis"].criteria
+    batches = [papers[i : i + JUDGE_BATCH] for i in range(0, len(papers), JUDGE_BATCH)]
+    results = await asyncio.gather(
+        *(_judge_batch(llm, state["query"], criteria, b) for b in batches)
+    )
+    return {j.paper.key: j for batch in results for j in batch}
+
+
+async def _judge_batch(
+    llm: LLM, query: str, criteria: list[Criterion], papers: list[Paper]
+) -> list[Judged]:
+    criteria_text = "\n".join(f"- {c.name}: {c.description}" for c in criteria)
+    paper_text = "\n\n".join(f"[{i}] {_paper_text(p)}" for i, p in enumerate(papers))
+    prompt = f"Request: {query}\n\nCriteria:\n{criteria_text}\n\nPapers:\n{paper_text}"
+    batch = await llm.structured("judge", JUDGE_SYSTEM, prompt, JudgementBatch)
+    by_index = {j.index: j for j in batch.judgements}
+    weights = {c.name: c.weight for c in criteria}
+    judged = []
+    for i, paper in enumerate(papers):
+        j = by_index.get(i)
+        if j is None:
+            continue  # the model skipped it: treat as unjudged rather than irrelevant
+        source_text = normalize_title(_paper_text(paper))
+        labels: dict[str, Label] = {}
+        evidence: dict[str, str] = {}
+        unverified = 0
+        for c in j.criteria:
+            labels[c.name] = c.label
+            if c.evidence and c.label != "not":
+                if normalize_title(c.evidence) in source_text:
+                    evidence[c.name] = c.evidence
+                else:
+                    unverified += 1  # quote not found in the text: never shown to the user
+        score = sum(weights.get(name, 0.0) * LABEL_POINTS[label] for name, label in labels.items())
+        judged.append(
+            Judged(paper, round(min(score, 1.0), 4), labels, evidence, j.summary, unverified)
+        )
+    return judged
+
+
+def _paper_text(p: Paper) -> str:
+    parts = [f"Title: {p.title}"]
+    if p.year or p.venue:
+        parts.append(f"Year/venue: {p.year or '?'} {p.venue or ''}".strip())
+    if p.authors:
+        parts.append("Authors: " + ", ".join(p.authors[:5]))
+    if p.abstract:
+        parts.append("Abstract: " + p.abstract[:ABSTRACT_CHARS])
+    for s in p.snippets[:2]:
+        parts.append("Passage: " + s[:SNIPPET_CHARS])
+    return "\n".join(parts)
+
+
+def _year_range(a: QueryAnalysis) -> str | None:
+    if not (a.year_from or a.year_to):
+        return None
+    return f"{a.year_from or ''}-{a.year_to or ''}"
+
+
+def _has_author(p: Paper, wanted: list[str]) -> bool:
+    names = " ".join(p.authors).lower()
+    return any(w.split()[-1].lower() in names for w in wanted if w.split())
+
+
+def _s2_ref(p: Paper) -> str | None:
+    """An identifier Semantic Scholar's citation endpoints accept."""
+    if p.s2_id:
+        return p.s2_id
+    if p.corpus_id:
+        return f"CorpusId:{p.corpus_id}"
+    if p.doi:
+        return f"DOI:{p.doi}"
+    if p.arxiv_id:
+        return f"arXiv:{re.sub(r'v\d+$', '', p.arxiv_id)}"
+    return None
+
+
+def _describe_analysis(a: QueryAnalysis) -> str:
+    crit = "; ".join(f"{c.name} ({c.weight:.2f})" for c in a.criteria)
+    return f"query type {a.query_type}; criteria: {crit}"
