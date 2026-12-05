@@ -19,9 +19,10 @@ is bounded.
 
 import asyncio
 import logging
+import operator
 import re
 from dataclasses import dataclass, field
-from typing import Literal, TypedDict
+from typing import Annotated, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
@@ -70,6 +71,19 @@ class QueryAnalysis(BaseModel):
     venue: str | None = None
 
 
+class MetadataPlan(BaseModel):
+    """A structured query for requests defined by metadata rather than topic."""
+
+    authors: list[str] = Field(default_factory=list, description="Papers by any of these.")
+    cites: list[str] = Field(
+        default_factory=list, description="Titles or names of papers every result must cite."
+    )
+    year_from: int | None = None
+    year_to: int | None = None
+    min_citations: int | None = Field(None, description="Results must have more citations.")
+    venue: str | None = Field(None, description="Venue name or acronym, e.g. 'ACL', 'Nature'.")
+
+
 class CriterionJudgement(BaseModel):
     name: str
     label: Label
@@ -94,6 +108,12 @@ You plan a literature search. Given a description of the papers a researcher wan
   engines, covering synonyms and alternative phrasings.
 - semantic_queries: 1-3 full-sentence paraphrases of the information need for semantic search.
 - year_from / year_to, authors, venue: only when the request states them explicitly.
+"""
+
+METADATA_SYSTEM = """\
+Turn a request for papers defined by metadata into a structured filter. Fill only what the
+request states: authors, papers every result must cite (by title or well-known name, e.g.
+"BERT", "T5"), year range, a minimum citation count, and a venue. Leave the rest empty.
 """
 
 JUDGE_SYSTEM = """\
@@ -129,7 +149,9 @@ class AgentState(TypedDict, total=False):
     results: list[Judged]
     first_round_estimate: RecallEstimate | None
     recall_estimate: RecallEstimate | None
-    trace: list[str]  # human-readable log of what the agent did
+    # Human-readable log of what the agent did. The reducer appends each step's lines; without
+    # it LangGraph would replace the list and keep only the last step's.
+    trace: Annotated[list[str], operator.add]
 
 
 ALL_SOURCES = frozenset(
@@ -174,6 +196,42 @@ def build_graph(deps: AgentDeps):  # type: ignore[no-untyped-def]
         for c in analysis.criteria:
             c.weight = c.weight / total
         return {"analysis": analysis, "trace": [_describe_analysis(analysis)]}
+
+    def after_analyze(state: AgentState) -> str:
+        """Metadata requests are exact filters over the scholarly graph, not topic search."""
+        return "metadata_search" if state["analysis"].query_type == "metadata" else "search"
+
+    async def metadata_search(state: AgentState) -> AgentState:
+        plan = await deps.llm.structured(
+            "plan_metadata", METADATA_SYSTEM, f"Request: {state['query']}", MetadataPlan
+        )
+        src = deps.sources
+        filters: list[str] = []
+        author_ids = [i for name in plan.authors for i in await src.openalex_author_ids(name)]
+        if author_ids:
+            filters.append("author.id:" + "|".join(author_ids))
+        for title in plan.cites:
+            work_id = await src.openalex_work_id(title)
+            if work_id:
+                filters.append(f"cites:{work_id}")
+        if plan.year_from:
+            filters.append(f"from_publication_date:{plan.year_from}-01-01")
+        if plan.year_to:
+            filters.append(f"to_publication_date:{plan.year_to}-12-31")
+        if plan.min_citations is not None:
+            filters.append(f"cited_by_count:>{plan.min_citations}")
+        papers = await src.openalex_filtered(filters) if filters else []
+        if plan.venue:
+            papers = [p for p in papers if _venue_matches(p.venue, plan.venue)] or papers
+        results = [Judged(p, 1.0, {}, {}, "Matches the requested metadata.") for p in papers]
+        return {
+            "results": results,
+            "recall_estimate": None,
+            "trace": [
+                f"metadata filter {filters or 'none'}; venue {plan.venue or 'any'}; "
+                f"{len(results)} papers"
+            ],
+        }
 
     async def search(state: AgentState) -> AgentState:
         a = state["analysis"]
@@ -316,10 +374,14 @@ def build_graph(deps: AgentDeps):  # type: ignore[no-untyped-def]
         ("expand", expand),
         ("judge_expansion", judge_expansion),
         ("rank", rank),
+        ("metadata_search", metadata_search),
     ]:
         graph.add_node(name, node)
     graph.add_edge(START, "analyze")
-    graph.add_edge("analyze", "search")
+    graph.add_conditional_edges(
+        "analyze", after_analyze, {"search": "search", "metadata_search": "metadata_search"}
+    )
+    graph.add_edge("metadata_search", END)
     graph.add_edge("search", "judge")
     graph.add_conditional_edges("judge", after_judge, {"expand": "expand", "rank": "rank"})
     graph.add_edge("expand", "judge_expansion")
@@ -439,6 +501,14 @@ def _paper_text(p: Paper) -> str:
     for s in p.snippets[:2]:
         parts.append("Passage: " + s[:SNIPPET_CHARS])
     return "\n".join(parts)
+
+
+def _venue_matches(venue: str | None, wanted: str) -> bool:
+    """Loose venue match: every word of the requested venue appears in the paper's venue."""
+    if not venue:
+        return False
+    have = normalize_title(venue)
+    return all(word in have for word in normalize_title(wanted).split())
 
 
 def _year_range(a: QueryAnalysis) -> str | None:

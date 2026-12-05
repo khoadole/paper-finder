@@ -120,6 +120,46 @@ class Sources:
             _from_openalex(w, f"{tag}:{query}") for w in body.get("results") or [] if w.get("title")
         ]
 
+    async def openalex_author_ids(self, name: str, limit: int = 2) -> list[str]:
+        """OpenAlex IDs of the authors best matching a name (most prolific first), since one
+        person is often split across several author records."""
+        body = await self.openalex.get_json(
+            "https://api.openalex.org/authors",
+            {"search": name, "per_page": 5, "select": "id,display_name,works_count"},
+        )
+        last = name.split()[-1].lower() if name.split() else ""
+        matches = [a for a in body.get("results") or [] if last in a["display_name"].lower()]
+        matches.sort(key=lambda a: -(a.get("works_count") or 0))
+        return [a["id"].rsplit("/", 1)[-1] for a in matches[:limit]]
+
+    async def openalex_work_id(self, title: str) -> str | None:
+        """The OpenAlex ID of the paper best matching a title or common name."""
+        body = await self.openalex.get_json(
+            OPENALEX_API, {"search": title, "per_page": 1, "select": "id,title"}
+        )
+        results = body.get("results") or []
+        return results[0]["id"].rsplit("/", 1)[-1] if results else None
+
+    async def openalex_filtered(self, filters: list[str], limit: int = 600) -> list[Paper]:
+        """Works matching all OpenAlex filters (e.g. "cites:W1", "author.id:A1|A2"), most
+        cited first, reading up to `limit` results (200 per page)."""
+        tag = "openalex_filter:" + ",".join(filters)
+        papers: list[Paper] = []
+        for page in range(1, limit // 200 + 1):
+            params = {
+                "filter": ",".join(filters),
+                "per_page": 200,
+                "page": page,
+                "sort": "cited_by_count:desc",
+                "select": OPENALEX_SELECT,
+            }
+            body = await self.openalex.get_json(OPENALEX_API, params)
+            results = body.get("results") or []
+            papers += [_from_openalex(w, tag) for w in results if w.get("title")]
+            if len(results) < 200:
+                break
+        return papers
+
     # --- arXiv -----------------------------------------------------------------------------------
 
     async def arxiv_search(self, query: str, limit: int = 30) -> list[Paper]:

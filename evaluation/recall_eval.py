@@ -57,6 +57,7 @@ def main() -> None:
     resolved: dict[str, list[str]] = json.loads(GOLD_FILE.read_text())
 
     points: list[tuple[float, float, str]] = []
+    pool_points: list[tuple[float, float, str]] = []  # vs recall within the retrieved pool
     missed_unjudged = missed_unretrieved = found_total = 0
     policy: dict[str, list[tuple[float, int]]] = {"always": [], "never": []}
     policy |= {f"adaptive@{t}": [] for t in TARGETS}
@@ -71,13 +72,19 @@ def main() -> None:
         points.append((row["estimate_final"]["recall"], measured, row["type"]))
         pool = set(row["pool"])
         found_keys = {k for r in results for k in r["keys"]}
+        in_pool = found_here = 0
         for keys in gold.values():
             if keys & found_keys:
                 found_total += 1
+                found_here += 1
+                in_pool += 1
             elif keys & pool:
                 missed_unjudged += 1
+                in_pool += 1
             else:
                 missed_unretrieved += 1
+        if in_pool:
+            pool_points.append((row["estimate_final"]["recall"], found_here / in_pool, row["type"]))
         exp_calls = expansion_calls(row["trace"])
         policy["always"].append((measured, exp_calls))
         policy["never"].append((recall_of(first, gold), 0))
@@ -106,6 +113,18 @@ def main() -> None:
             f"  {qtype:9s} n={len(sub):2d}  estimated {statistics.mean(p[0] for p in sub):.3f}"
             f"  measured {statistics.mean(p[1] for p in sub):.3f}"
         )
+
+    pe, pm = [p[0] for p in pool_points], [p[1] for p in pool_points]
+    if pool_points:
+        print(
+            f"\nWithin the retrieved pool ({len(pool_points)} queries whose known papers were "
+            f"retrieved): mean estimated {statistics.mean(pe):.3f}, "
+            f"measured {statistics.mean(pm):.3f}"
+        )
+        if len(set(pe)) > 1 and len(set(pm)) > 1:
+            print(f"  Pearson r = {statistics.correlation(pe, pm):.3f}")
+        under = sum(1 for e, m in zip(pe, pm, strict=True) if e <= m)
+        print(f"  estimate <= measured (conservative) on {under}/{len(pe)} queries")
 
     print("\nStopping rule (measured recall of known papers vs expansion judging calls)")
     always_calls = sum(c for _, c in policy["always"]) or 1

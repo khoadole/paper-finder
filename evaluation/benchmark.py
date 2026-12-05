@@ -191,7 +191,14 @@ async def run(split: str, limit: int, name: str, config: AgentConfig, concurrenc
                     "estimate_first": _as_dict(state.get("first_round_estimate")),
                     "estimate_final": _as_dict(state.get("recall_estimate")),
                     # every candidate the searches retrieved, to locate misses afterwards
-                    "pool": sorted({k for p in state["candidates"] for k in identity_keys(p)}),
+                    # (the metadata route filters exactly, so its results are its pool)
+                    "pool": sorted(
+                        {
+                            k
+                            for p in state.get("candidates") or [j.paper for j in results]
+                            for k in identity_keys(p)
+                        }
+                    ),
                     "results": [
                         {
                             "title": j.paper.title,

@@ -113,3 +113,62 @@ def test_s2_ref_prefers_semantic_scholar_ids() -> None:
     assert _s2_ref(Paper("t", corpus_id=5)) == "CorpusId:5"
     assert _s2_ref(Paper("t", arxiv_id="2501.10120v2")) == "arXiv:2501.10120"
     assert _s2_ref(Paper("t")) is None
+
+
+def test_trace_accumulates_across_graph_steps() -> None:
+    """Regression: without a reducer, LangGraph kept only the last step's trace line."""
+    from langgraph.graph import END, START, StateGraph
+
+    from paperfinder.agent import AgentState
+
+    graph = StateGraph(AgentState)
+    graph.add_node("a", lambda s: {"trace": ["step a"]})
+    graph.add_node("b", lambda s: {"trace": ["step b"]})
+    graph.add_edge(START, "a")
+    graph.add_edge("a", "b")
+    graph.add_edge("b", END)
+    final = graph.compile().invoke({"query": "q", "trace": []})
+    assert final["trace"] == ["step a", "step b"]
+
+
+def test_venue_match_requires_every_requested_word() -> None:
+    from paperfinder.agent import _venue_matches
+
+    assert _venue_matches("Nature Communications", "Nature")
+    assert _venue_matches("Proceedings of NAACL-HLT 2012", "NAACL")
+    assert not _venue_matches("Science Advances", "Nature")
+    assert not _venue_matches(None, "ACL")
+
+
+def test_metadata_requests_are_routed_to_exact_filters() -> None:
+    from paperfinder.agent import AgentDeps, MetadataPlan, build_graph
+
+    class FakeLLM:
+        async def structured(self, step: str, system: str, prompt: str, schema: Any) -> Any:
+            if step == "analyze":
+                return analysis(query_type="metadata")
+            assert step == "plan_metadata"
+            return MetadataPlan(cites=["T5"], year_from=2023, min_citations=50)
+
+    class FakeSources:
+        filters: list[str] = []
+
+        async def openalex_author_ids(self, name: str) -> list[str]:
+            return []
+
+        async def openalex_work_id(self, title: str) -> str:
+            return "W42"
+
+        async def openalex_filtered(self, filters: list[str]) -> list[Paper]:
+            FakeSources.filters = filters
+            return [Paper("A paper citing T5", venue="ACL")]
+
+    deps = AgentDeps(sources=FakeSources(), llm=FakeLLM())  # type: ignore[arg-type]
+    final = asyncio.run(build_graph(deps).ainvoke({"query": "papers citing T5", "trace": []}))
+    assert FakeSources.filters == [
+        "cites:W42",
+        "from_publication_date:2023-01-01",
+        "cited_by_count:>50",
+    ]
+    assert [j.paper.title for j in final["results"]] == ["A paper citing T5"]
+    assert "candidates" not in final  # topic search never ran
