@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PaperFinder</title>
+<style>
+  :root { --ink:#1c2433; --muted:#5b6577; --line:#e3e7ee; --accent:#1d4ed8; --good:#047857; --bg:#f6f7fa; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--ink); background:var(--bg); }
+  main { max-width: 900px; margin: 0 auto; padding: 32px 16px 64px; }
+  h1 { margin: 0 0 4px; font-size: 28px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  form { display:flex; gap:8px; }
+  textarea { flex:1; padding:10px 12px; border:1px solid var(--line); border-radius:8px; font:inherit; resize:vertical; min-height:48px; }
+  button { padding:0 18px; border:0; border-radius:8px; background:var(--accent); color:#fff; font-weight:600; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  .examples { margin:10px 0 24px; font-size:13px; color:var(--muted); }
+  .examples button { background:#fff; color:var(--ink); border:1px solid var(--line); padding:3px 10px; margin:4px 4px 0 0; font-weight:400; border-radius:999px; }
+  #trace { list-style:none; padding:12px 14px; margin:0 0 16px; background:#fff; border:1px solid var(--line); border-radius:8px; font-size:13px; color:var(--muted); }
+  #trace:empty { display:none; }
+  #trace li::before { content:"✓ "; color:var(--good); }
+  .estimate { padding:12px 14px; border-radius:8px; background:#ecfdf5; border:1px solid #a7f3d0; margin-bottom:16px; }
+  .paper { background:#fff; border:1px solid var(--line); border-radius:8px; padding:14px 16px; margin-bottom:10px; }
+  .paper h3 { margin:0; font-size:16px; }
+  .paper h3 a { color:var(--ink); text-decoration:none; } .paper h3 a:hover { text-decoration:underline; }
+  .meta { color:var(--muted); font-size:13px; margin:2px 0 6px; }
+  .score { float:right; font-weight:700; color:var(--accent); }
+  .quote { font-size:13px; margin:4px 0 0; padding-left:10px; border-left:3px solid var(--line); }
+  .quote b { color:var(--good); font-weight:600; }
+  .tags span { display:inline-block; font-size:11px; padding:1px 8px; margin:6px 4px 0 0; border:1px solid var(--line); border-radius:999px; color:var(--muted); }
+  .error { color:#b91c1c; }
+</style>
+</head>
+<body>
+<main>
+  <h1>PaperFinder</h1>
+  <p class="sub">Describe the papers you are looking for. The agent searches Semantic Scholar, OpenAlex and arXiv,
+    judges each candidate against your criteria with quoted evidence, and estimates how complete the result is.</p>
+  <form id="form">
+    <label for="q" hidden>Query</label>
+    <textarea id="q" maxlength="500" placeholder="e.g. clustering-based efficient attention mechanisms in Transformers"></textarea>
+    <button id="go" type="submit">Find papers</button>
+  </form>
+  <div class="examples">Try:
+    <button type="button">clustering-based efficient attention mechanisms in Transformer models</button>
+    <button type="button">LLM agents that follow citation graphs to find related papers</button>
+    <button type="button">stopping rules for technology-assisted review with a recall guarantee</button>
+  </div>
+  <ul id="trace" aria-live="polite"></ul>
+  <div id="out" aria-live="polite"></div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]));
+const safeUrl = (u) => (u && /^https?:\/\//i.test(u)) ? u : null;
+
+document.querySelectorAll(".examples button").forEach((b) =>
+  b.addEventListener("click", () => { $("q").value = b.textContent; $("form").requestSubmit(); }));
+
+$("form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const query = $("q").value.trim();
+  if (!query) return;
+  $("go").disabled = true; $("trace").innerHTML = ""; $("out").innerHTML = "<p class='sub'>Working…</p>";
+  try {
+    const res = await fetch("/api/find", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query }) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i; while ((i = buf.indexOf("\n\n")) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 2);
+        if (line.startsWith("data: ")) handle(JSON.parse(line.slice(6)));
+      }
+    }
+  } catch (err) { $("out").innerHTML = `<p class="error">${esc(err.message)}</p>`; }
+  $("go").disabled = false;
+});
+
+function handle(ev) {
+  if (ev.type === "step") for (const t of ev.trace) { const li = document.createElement("li"); li.textContent = `${ev.node}: ${t}`; $("trace").appendChild(li); }
+  else if (ev.type === "error") $("out").innerHTML = `<p class="error">${esc(ev.message)}</p>`;
+  else if (ev.type === "result") render(ev);
+}
+
+function render(ev) {
+  const est = ev.recall_estimate;
+  let html = est ? `<div class="estimate"><b>Estimated recall ${Math.round(est.recall * 100)}%</b> — ${est.found} relevant papers found;
+    a random sample of ${est.sample_size} unjudged candidates had ${est.sample_hits} relevant, so about ${Math.round(est.remaining_estimate)} more may remain.</div>` : "";
+  if (!ev.papers.length) html += "<p class='sub'>No relevant papers found.</p>";
+  for (const p of ev.papers) {
+    const url = safeUrl(p.url);
+    const title = url ? `<a href="${esc(url)}" target="_blank" rel="noreferrer">${esc(p.title)}</a>` : esc(p.title);
+    const quotes = Object.entries(p.evidence).map(([c, q]) => `<p class="quote"><b>${esc(c)}:</b> “${esc(q)}”</p>`).join("");
+    html += `<article class="paper"><span class="score">${p.score.toFixed(2)}</span><h3>${title}</h3>
+      <div class="meta">${esc(p.year ?? "")} ${p.venue ? "· " + esc(p.venue) : ""} ${p.authors.length ? "· " + esc(p.authors.slice(0, 3).join(", ")) : ""}</div>
+      <div>${esc(p.summary)}</div>${quotes}
+      <div class="tags">${p.found_by.map((t) => `<span>${esc(t)}</span>`).join("")}</div></article>`;
+  }
+  $("out").innerHTML = html;
+}
+</script>
+</body>
+</html>
