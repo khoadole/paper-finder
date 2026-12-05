@@ -34,9 +34,8 @@ log = logging.getLogger(__name__)
 
 # Budgets: they bound cost (LLM calls) and latency per query.
 RESULTS_PER_SEARCH = 40
-JUDGE_INITIAL = 40
-JUDGE_EXPANSION = 20
-JUDGE_BATCH = 8
+JUDGE_INITIAL = 30
+JUDGE_EXPANSION = 15
 EXPANSION_SEEDS = 5
 EXPANSION_PER_SEED = 40
 RRF_K = 60
@@ -77,13 +76,10 @@ class CriterionJudgement(BaseModel):
 
 
 class PaperJudgement(BaseModel):
-    index: int
     criteria: list[CriterionJudgement]
-    summary: str = Field(description="One sentence: why the paper is or is not relevant.")
-
-
-class JudgementBatch(BaseModel):
-    judgements: list[PaperJudgement]
+    summary: str | None = Field(
+        None, description="If any criterion is met: why the paper is relevant, <= 20 words."
+    )
 
 
 ANALYZE_SYSTEM = """\
@@ -100,14 +96,13 @@ You plan a literature search. Given a description of the papers a researcher wan
 """
 
 JUDGE_SYSTEM = """\
-You judge whether research papers match a search request, criterion by criterion.
-For each paper and each criterion, label:
+You judge whether a research paper matches a search request, criterion by criterion. Label:
 - "perfect": the paper clearly satisfies the criterion;
 - "somewhat": partly, indirectly, or only as a minor aspect;
 - "not": it does not.
 For "perfect" and "somewhat", give evidence: an EXACT quote (at most 25 words) copied from the
-paper text shown. Never paraphrase in the evidence field. Use the paper text only.
-Return one judgement per paper, using the paper's index.
+paper text shown; never paraphrase it. For "not", give no evidence. Write the summary only if
+at least one criterion is met. Use the paper text only.
 """
 
 
@@ -134,11 +129,27 @@ class AgentState(TypedDict, total=False):
     trace: list[str]  # human-readable log of what the agent did
 
 
+ALL_SOURCES = frozenset(
+    {"s2_search", "s2_snippet", "openalex_search", "openalex_semantic", "arxiv"}
+)
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    """Switches used to measure what each component contributes (ablations)."""
+
+    sources: frozenset[str] = ALL_SOURCES
+    query_variants: bool = True  # False: only the first keyword and semantic query
+    expansion: bool = True  # citation expansion from highly relevant seeds
+    judge_initial: int = JUDGE_INITIAL
+    judge_expansion: int = JUDGE_EXPANSION
+
+
 @dataclass
 class AgentDeps:
     sources: Sources
     llm: LLM
-    trace_events: list[str] = field(default_factory=list)
+    config: AgentConfig = field(default_factory=AgentConfig)
 
 
 # --- Graph ------------------------------------------------------------------------------------
@@ -159,21 +170,26 @@ def build_graph(deps: AgentDeps):  # type: ignore[no-untyped-def]
     async def search(state: AgentState) -> AgentState:
         a = state["analysis"]
         year = _year_range(a)
+        cfg, src = deps.config, deps.sources
         keyword_queries = list(a.keyword_queries)
+        semantic_queries = list(a.semantic_queries)
+        if not cfg.query_variants:
+            keyword_queries, semantic_queries = keyword_queries[:1], semantic_queries[:1]
         if a.title:
             keyword_queries.insert(0, a.title)
         tasks = []
         for q in keyword_queries:
-            tasks += [
-                deps.sources.s2_search(q, RESULTS_PER_SEARCH, year),
-                deps.sources.openalex_search(q, RESULTS_PER_SEARCH, year=year),
-                deps.sources.arxiv_search(q, 20),
-            ]
-        for q in a.semantic_queries:
-            tasks += [
-                deps.sources.s2_snippet_search(q, RESULTS_PER_SEARCH * 2),
-                deps.sources.openalex_search(q, RESULTS_PER_SEARCH, semantic=True, year=year),
-            ]
+            if "s2_search" in cfg.sources:
+                tasks.append(src.s2_search(q, RESULTS_PER_SEARCH, year))
+            if "openalex_search" in cfg.sources:
+                tasks.append(src.openalex_search(q, RESULTS_PER_SEARCH, year=year))
+            if "arxiv" in cfg.sources:
+                tasks.append(src.arxiv_search(q, 20))
+        for q in semantic_queries:
+            if "s2_snippet" in cfg.sources:
+                tasks.append(src.s2_snippet_search(q, RESULTS_PER_SEARCH * 2))
+            if "openalex_semantic" in cfg.sources:
+                tasks.append(src.openalex_search(q, RESULTS_PER_SEARCH, semantic=True, year=year))
         outcomes = await asyncio.gather(*tasks, return_exceptions=True)
         ranked_lists = [r for r in outcomes if isinstance(r, list)]
         failures = [r for r in outcomes if isinstance(r, BaseException)]
@@ -184,16 +200,20 @@ def build_graph(deps: AgentDeps):  # type: ignore[no-untyped-def]
         return {
             "candidates": candidates,
             "trace": [
-                f"searched {len(tasks)} queries across 5 tools "
+                f"ran {len(tasks)} searches across {len(cfg.sources)} sources "
                 f"({len(failures)} failed); {len(candidates)} unique candidates"
             ],
         }
 
     async def judge(state: AgentState) -> AgentState:
-        judged = await judge_papers(deps.llm, state, state["candidates"][:JUDGE_INITIAL])
+        judged = await judge_papers(
+            deps.llm, state, state["candidates"][: deps.config.judge_initial]
+        )
         return {"judged": judged, "trace": [f"judged {len(judged)} top candidates"]}
 
     async def expand(state: AgentState) -> AgentState:
+        if not deps.config.expansion:
+            return {"expansion": [], "trace": ["citation expansion disabled"]}
         judged = state["judged"]
         seeds = [
             j.paper
@@ -224,7 +244,9 @@ def build_graph(deps: AgentDeps):  # type: ignore[no-untyped-def]
         }
 
     async def judge_expansion(state: AgentState) -> AgentState:
-        extra = await judge_papers(deps.llm, state, state["expansion"][:JUDGE_EXPANSION])
+        extra = await judge_papers(
+            deps.llm, state, state["expansion"][: deps.config.judge_expansion]
+        )
         return {
             "judged": {**state["judged"], **extra},
             "trace": [f"judged {len(extra)} citation-expansion candidates"],
@@ -312,44 +334,45 @@ def apply_metadata_filters(papers: list[Paper], a: QueryAnalysis) -> list[Paper]
 
 
 async def judge_papers(llm: LLM, state: AgentState, papers: list[Paper]) -> dict[str, Judged]:
+    """Judge each paper on its own: one cached LLM call per (request, criteria, paper).
+
+    Per-paper calls cost slightly more input than batching, but a verdict is then reused by
+    every later run that meets the same paper (ablations, the recall-estimation experiments),
+    and one malformed answer cannot spoil a whole batch.
+    """
     criteria = state["analysis"].criteria
-    batches = [papers[i : i + JUDGE_BATCH] for i in range(0, len(papers), JUDGE_BATCH)]
-    results = await asyncio.gather(
-        *(_judge_batch(llm, state["query"], criteria, b) for b in batches)
+    outcomes = await asyncio.gather(
+        *(_judge_one(llm, state["query"], criteria, p) for p in papers), return_exceptions=True
     )
-    return {j.paper.key: j for batch in results for j in batch}
-
-
-async def _judge_batch(
-    llm: LLM, query: str, criteria: list[Criterion], papers: list[Paper]
-) -> list[Judged]:
-    criteria_text = "\n".join(f"- {c.name}: {c.description}" for c in criteria)
-    paper_text = "\n\n".join(f"[{i}] {_paper_text(p)}" for i, p in enumerate(papers))
-    prompt = f"Request: {query}\n\nCriteria:\n{criteria_text}\n\nPapers:\n{paper_text}"
-    batch = await llm.structured("judge", JUDGE_SYSTEM, prompt, JudgementBatch)
-    by_index = {j.index: j for j in batch.judgements}
-    weights = {c.name: c.weight for c in criteria}
-    judged = []
-    for i, paper in enumerate(papers):
-        j = by_index.get(i)
-        if j is None:
-            continue  # the model skipped it: treat as unjudged rather than irrelevant
-        source_text = normalize_title(_paper_text(paper))
-        labels: dict[str, Label] = {}
-        evidence: dict[str, str] = {}
-        unverified = 0
-        for c in j.criteria:
-            labels[c.name] = c.label
-            if c.evidence and c.label != "not":
-                if normalize_title(c.evidence) in source_text:
-                    evidence[c.name] = c.evidence
-                else:
-                    unverified += 1  # quote not found in the text: never shown to the user
-        score = sum(weights.get(name, 0.0) * LABEL_POINTS[label] for name, label in labels.items())
-        judged.append(
-            Judged(paper, round(min(score, 1.0), 4), labels, evidence, j.summary, unverified)
-        )
+    judged = {}
+    for paper, outcome in zip(papers, outcomes, strict=True):
+        if isinstance(outcome, BaseException):
+            log.warning("judging failed for %r: %s", paper.title[:60], outcome)
+            continue  # unjudged rather than irrelevant
+        judged[paper.key] = outcome
     return judged
+
+
+async def _judge_one(llm: LLM, query: str, criteria: list[Criterion], paper: Paper) -> Judged:
+    criteria_text = "\n".join(f"- {c.name}: {c.description}" for c in criteria)
+    prompt = f"Request: {query}\n\nCriteria:\n{criteria_text}\n\nPaper:\n{_paper_text(paper)}"
+    verdict = await llm.structured("judge", JUDGE_SYSTEM, prompt, PaperJudgement)
+    weights = {c.name: c.weight for c in criteria}
+    source_text = normalize_title(_paper_text(paper))
+    labels: dict[str, Label] = {}
+    evidence: dict[str, str] = {}
+    unverified = 0
+    for c in verdict.criteria:
+        labels[c.name] = c.label
+        if c.evidence and c.label != "not":
+            if normalize_title(c.evidence) in source_text:
+                evidence[c.name] = c.evidence
+            else:
+                unverified += 1  # quote not found in the text: never shown to the user
+    score = sum(weights.get(name, 0.0) * LABEL_POINTS[label] for name, label in labels.items())
+    return Judged(
+        paper, round(min(score, 1.0), 4), labels, evidence, verdict.summary or "", unverified
+    )
 
 
 def _paper_text(p: Paper) -> str:

@@ -31,6 +31,8 @@ class Usage:
     prompt_tokens: int = 0
     output_tokens: int = 0
     by_step: dict[str, int] = field(default_factory=dict)  # calls per agent step
+    # tokens per step: [prompt, output]; lets cost be split between agent and evaluation
+    tokens_by_step: dict[str, list[int]] = field(default_factory=dict)
 
 
 class LLM:
@@ -88,8 +90,11 @@ class LLM:
         self.usage.calls += 1
         self.usage.by_step[step] = self.usage.by_step.get(step, 0) + 1
         if meta:
-            self.usage.prompt_tokens += meta.prompt_token_count or 0
+            prompt = meta.prompt_token_count or 0
             # Thinking tokens are billed as output.
-            self.usage.output_tokens += (meta.candidates_token_count or 0) + (
-                meta.thoughts_token_count or 0
-            )
+            output = (meta.candidates_token_count or 0) + (meta.thoughts_token_count or 0)
+            self.usage.prompt_tokens += prompt
+            self.usage.output_tokens += output
+            step_tokens = self.usage.tokens_by_step.setdefault(step, [0, 0])
+            step_tokens[0] += prompt
+            step_tokens[1] += output

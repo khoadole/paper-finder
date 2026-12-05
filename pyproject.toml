@@ -38,4 +38,4 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 
 [tool.mypy]
 strict = true
-packages = ["paperfinder"]
+packages = ["paperfinder", "evaluation"]

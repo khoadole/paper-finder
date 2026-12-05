@@ -4,12 +4,11 @@ from typing import Any
 from paperfinder.agent import (
     Criterion,
     CriterionJudgement,
-    JudgementBatch,
     PaperJudgement,
     QueryAnalysis,
-    _judge_batch,
     _s2_ref,
     apply_metadata_filters,
+    judge_papers,
     rrf_merge,
 )
 from paperfinder.models import Paper
@@ -51,11 +50,14 @@ def test_metadata_filters_on_year_and_author() -> None:
 
 
 class FakeLLM:
-    def __init__(self, batch: JudgementBatch) -> None:
-        self.batch = batch
+    """Returns a canned verdict per paper title."""
 
-    async def structured(self, *_: Any) -> JudgementBatch:
-        return self.batch
+    def __init__(self, verdicts: dict[str, PaperJudgement]) -> None:
+        self.verdicts = verdicts
+
+    async def structured(self, step: str, system: str, prompt: str, schema: Any) -> Any:
+        title = prompt.split("Title: ", 1)[1].split("\n", 1)[0]
+        return self.verdicts[title]
 
 
 def test_judge_scores_by_weighted_criteria_and_drops_unverified_quotes() -> None:
@@ -66,41 +68,44 @@ def test_judge_scores_by_weighted_criteria_and_drops_unverified_quotes() -> None
     papers = [
         Paper("Paper zero", abstract="We study clustering-based attention for transformers."),
         Paper("Paper one", abstract="Unrelated work."),
-        Paper("Paper two", abstract="Skipped by the model."),
     ]
-    batch = JudgementBatch(
-        judgements=[
-            PaperJudgement(
-                index=0,
-                summary="Matches.",
-                criteria=[
-                    CriterionJudgement(
-                        name="Topic",
-                        label="perfect",
-                        evidence="clustering-based attention for transformers",
-                    ),
-                    CriterionJudgement(
-                        name="Method", label="somewhat", evidence="a quote that is not in the paper"
-                    ),
-                ],
-            ),
-            PaperJudgement(
-                index=1,
-                summary="No.",
-                criteria=[
-                    CriterionJudgement(name="Topic", label="not"),
-                    CriterionJudgement(name="Method", label="not"),
-                ],
-            ),
-        ]
-    )
-    judged = asyncio.run(_judge_batch(FakeLLM(batch), "q", criteria, papers))  # type: ignore[arg-type]
-    assert [j.paper.title for j in judged] == ["Paper zero", "Paper one"]  # unjudged one omitted
-    top = judged[0]
+    verdicts = {
+        "Paper zero": PaperJudgement(
+            summary="Matches.",
+            criteria=[
+                CriterionJudgement(
+                    name="Topic",
+                    label="perfect",
+                    evidence="clustering-based attention for transformers",
+                ),
+                CriterionJudgement(
+                    name="Method", label="somewhat", evidence="a quote that is not in the paper"
+                ),
+            ],
+        ),
+        "Paper one": PaperJudgement(
+            criteria=[
+                CriterionJudgement(name="Topic", label="not"),
+                CriterionJudgement(name="Method", label="not"),
+            ]
+        ),
+    }
+    state: Any = {"query": "q", "analysis": analysis(criteria=criteria)}
+    judged = asyncio.run(judge_papers(FakeLLM(verdicts), state, papers))  # type: ignore[arg-type]
+    top, other = judged[papers[0].key], judged[papers[1].key]
     assert top.score == round(0.6 * 1 + 0.4 / 3, 4)
     assert top.evidence == {"Topic": "clustering-based attention for transformers"}
     assert top.unverified_quotes == 1
-    assert judged[1].score == 0.0
+    assert other.score == 0.0 and other.summary == ""
+
+
+def test_judge_skips_papers_whose_judging_failed() -> None:
+    class FailingLLM:
+        async def structured(self, *_: Any) -> Any:
+            raise RuntimeError("no valid output")
+
+    state: Any = {"query": "q", "analysis": analysis()}
+    assert asyncio.run(judge_papers(FailingLLM(), state, [Paper("x")])) == {}  # type: ignore[arg-type]
 
 
 def test_s2_ref_prefers_semantic_scholar_ids() -> None:

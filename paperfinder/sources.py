@@ -29,8 +29,12 @@ class Sources:
 
     def __init__(self, settings: Settings, cache: Cache) -> None:
         s2_headers = {"x-api-key": settings.s2_api_key} if settings.s2_api_key else {}
-        # 1 request/second per Semantic Scholar key; a margin avoids edge-of-window 429s.
-        self.s2 = ApiClient("s2", cache, min_interval=1.1, headers=s2_headers)
+        # 1 request/second per Semantic Scholar key; a margin avoids edge-of-window 429s. The
+        # API often throttles even within that limit, so Semantic Scholar is best-effort: few
+        # retries, short waits, and the other sources carry the query when it fails.
+        self.s2 = ApiClient(
+            "s2", cache, min_interval=1.1, headers=s2_headers, max_attempts=3, max_delay=8.0
+        )
         oa_headers = (
             {"Authorization": f"Bearer {settings.openalex_api_key}"}
             if settings.openalex_api_key

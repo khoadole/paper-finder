@@ -16,7 +16,7 @@ from paperfinder.cache import Cache
 
 log = logging.getLogger(__name__)
 
-MAX_ATTEMPTS = 6
+DEFAULT_ATTEMPTS = 6
 
 
 class ApiClient:
@@ -27,6 +27,8 @@ class ApiClient:
         min_interval: float,
         headers: dict[str, str] | None = None,
         timeout: float = 30.0,
+        max_attempts: int = DEFAULT_ATTEMPTS,
+        max_delay: float = 60.0,
     ) -> None:
         self.name = name
         self._cache = cache
@@ -34,6 +36,9 @@ class ApiClient:
         self._client = httpx.AsyncClient(headers=headers or {}, timeout=timeout)
         self._lock = asyncio.Lock()
         self._last_request = 0.0
+        # A small budget makes a throttled source fail fast instead of stalling the agent.
+        self._max_attempts = max_attempts
+        self._max_delay = max_delay
 
     async def get_json(self, url: str, params: dict[str, Any] | None = None) -> Any:
         return await self._request("GET", url, params=params)
@@ -59,7 +64,7 @@ class ApiClient:
             return cached
 
         delay = 2.0
-        for attempt in range(1, MAX_ATTEMPTS + 1):
+        for attempt in range(1, self._max_attempts + 1):
             await self._pace()
             try:
                 response = await self._client.request(method, url, params=params, json=body)
@@ -79,10 +84,12 @@ class ApiClient:
                     attempt,
                     delay,
                 )
-            if attempt < MAX_ATTEMPTS:
+            if attempt < self._max_attempts:
                 await asyncio.sleep(delay)
-                delay = min(delay * 2, 60.0)
-        raise RuntimeError(f"{self.name}: request failed after {MAX_ATTEMPTS} attempts: {url}")
+                delay = min(delay * 2, self._max_delay)
+        raise RuntimeError(
+            f"{self.name}: request failed after {self._max_attempts} attempts: {url}"
+        )
 
     async def _pace(self) -> None:
         """Space requests at least `min_interval` apart (shared by concurrent callers)."""
