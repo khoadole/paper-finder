@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 
 from paperfinder.llm import LLM
 from paperfinder.models import Paper, normalize_title
+from paperfinder.recall import RecallEstimate, estimate_recall, sample_pool
 from paperfinder.sources import Sources
 
 log = logging.getLogger(__name__)
@@ -126,6 +127,8 @@ class AgentState(TypedDict, total=False):
     judged: dict[str, Judged]  # by Paper.key
     expansion: list[Paper]
     results: list[Judged]
+    first_round_estimate: RecallEstimate | None
+    recall_estimate: RecallEstimate | None
     trace: list[str]  # human-readable log of what the agent did
 
 
@@ -143,6 +146,11 @@ class AgentConfig:
     expansion: bool = True  # citation expansion from highly relevant seeds
     judge_initial: int = JUDGE_INITIAL
     judge_expansion: int = JUDGE_EXPANSION
+    # Part 3: skip citation expansion when the first round's estimated recall is already high.
+    adaptive_stop: bool = False
+    stop_recall: float = 0.8
+    # Random unjudged candidates judged to estimate what the top-N missed (0 disables it).
+    recall_sample: int = 8
 
 
 @dataclass
@@ -206,10 +214,35 @@ def build_graph(deps: AgentDeps):  # type: ignore[no-untyped-def]
         }
 
     async def judge(state: AgentState) -> AgentState:
-        judged = await judge_papers(
-            deps.llm, state, state["candidates"][: deps.config.judge_initial]
+        cfg = deps.config
+        top = state["candidates"][: cfg.judge_initial]
+        rest = state["candidates"][cfg.judge_initial :]
+        sample = sample_pool(rest, cfg.recall_sample, seed=state["query"])
+        judged = await judge_papers(deps.llm, state, top + sample)
+        sample_keys = {p.key for p in sample}
+        hits = sum(1 for k in sample_keys if k in judged and judged[k].score > RELEVANT_SCORE)
+        judged_sample = sum(1 for k in sample_keys if k in judged)
+        estimate = estimate_recall(
+            found=len(relevant_papers(judged)),
+            sample_size=judged_sample,
+            sample_hits=hits,
+            unsampled_pool=len(rest) - len(sample),
         )
-        return {"judged": judged, "trace": [f"judged {len(judged)} top candidates"]}
+        return {
+            "judged": judged,
+            "first_round_estimate": estimate,
+            "trace": [
+                f"judged {len(top)} top and {len(sample)} sampled candidates; "
+                + estimate.describe()
+            ],
+        }
+
+    def after_judge(state: AgentState) -> str:
+        """The stopping rule: expand only while estimated recall is below the target."""
+        estimate = state.get("first_round_estimate")
+        if deps.config.adaptive_stop and estimate and estimate.recall >= deps.config.stop_recall:
+            return "rank"
+        return "expand"
 
     async def expand(state: AgentState) -> AgentState:
         if not deps.config.expansion:
@@ -257,7 +290,23 @@ def build_graph(deps: AgentDeps):  # type: ignore[no-untyped-def]
             (j for j in state["judged"].values() if j.score > RELEVANT_SCORE),
             key=lambda j: (-j.score, -(j.paper.citation_count or 0)),
         )
-        return {"results": results, "trace": [f"{len(results)} papers judged relevant"]}
+        # Final estimate: everything found (citation expansion included) against the estimated
+        # remainder of the search pool from the first-round sample.
+        first = state.get("first_round_estimate")
+        estimate = None
+        if first is not None:
+            estimate = estimate_recall(
+                found=len(results),
+                sample_size=first.sample_size,
+                sample_hits=first.sample_hits,
+                unsampled_pool=first.unsampled_pool,
+            )
+        note = estimate.describe() if estimate else "no recall estimate"
+        return {
+            "results": results,
+            "recall_estimate": estimate,
+            "trace": [f"{len(results)} papers judged relevant; {note}"],
+        }
 
     graph = StateGraph(AgentState)
     for name, node in [
@@ -272,7 +321,7 @@ def build_graph(deps: AgentDeps):  # type: ignore[no-untyped-def]
     graph.add_edge(START, "analyze")
     graph.add_edge("analyze", "search")
     graph.add_edge("search", "judge")
-    graph.add_edge("judge", "expand")
+    graph.add_conditional_edges("judge", after_judge, {"expand": "expand", "rank": "rank"})
     graph.add_edge("expand", "judge_expansion")
     graph.add_edge("judge_expansion", "rank")
     graph.add_edge("rank", END)
@@ -280,6 +329,10 @@ def build_graph(deps: AgentDeps):  # type: ignore[no-untyped-def]
 
 
 # --- Steps, kept as plain functions so they can be unit-tested --------------------------------
+
+
+def relevant_papers(judged: dict[str, Judged]) -> list[Paper]:
+    return [j.paper for j in judged.values() if j.score > RELEVANT_SCORE]
 
 
 def rrf_merge(ranked_lists: list[list[Paper]]) -> list[Paper]:

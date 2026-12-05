@@ -176,6 +176,10 @@ async def run(split: str, limit: int, name: str, config: AgentConfig, concurrenc
                     "unverified_quotes": sum(j.unverified_quotes for j in results),
                     "quotes": sum(len(j.evidence) for j in results),
                     "trace": state["trace"],
+                    "estimate_first": _as_dict(state.get("first_round_estimate")),
+                    "estimate_final": _as_dict(state.get("recall_estimate")),
+                    # every candidate the searches retrieved, to locate misses afterwards
+                    "pool": sorted({k for p in state["candidates"] for k in identity_keys(p)}),
                     "results": [
                         {
                             "title": j.paper.title,
@@ -195,6 +199,10 @@ async def run(split: str, limit: int, name: str, config: AgentConfig, concurrenc
             f.write(json.dumps(row) + "\n")
     print_summary(name, rows, config, usage.tokens_by_step, usage.cached_calls)
     return out_path
+
+
+def _as_dict(value: Any) -> dict[str, Any] | None:
+    return None if value is None else asdict(value)
 
 
 def describe_config(config: AgentConfig) -> dict[str, Any]:
@@ -255,6 +263,13 @@ def main() -> None:
     parser.add_argument("--no-expansion", action="store_true")
     parser.add_argument("--no-variants", action="store_true")
     parser.add_argument("--sources", default=",".join(sorted(ALL_SOURCES)))
+    parser.add_argument("--recall-sample", type=int, default=AgentConfig().recall_sample)
+    parser.add_argument(
+        "--adaptive-stop",
+        type=float,
+        default=None,
+        help="skip citation expansion when estimated recall >= this value",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     for noisy in ("httpx", "httpx2", "paperfinder.http", "paperfinder.agent", "google_genai"):
@@ -264,6 +279,9 @@ def main() -> None:
         expansion=not args.no_expansion,
         query_variants=not args.no_variants,
         sources=frozenset(args.sources.split(",")),
+        recall_sample=args.recall_sample,
+        adaptive_stop=args.adaptive_stop is not None,
+        stop_recall=args.adaptive_stop or 0.8,
     )
     asyncio.run(run(args.split, args.limit, args.name, config, args.concurrency))
 
