@@ -1,0 +1,133 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[a4paper,margin=0.75in,columnsep=0.25in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{times}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{booktabs,graphicx,xcolor,hyperref,enumitem}
+\setlist{nosep,leftmargin=*}
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+
+\title{\vspace{-1.5em}PaperFinder: A Paper-Finding Agent that Knows What It Missed}
+\author{Do Le Khoa}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We study Ai2 Asta's \emph{Find Papers} from its open-source snapshot and through a side-by-side
+comparison with Google Scholar, build an agent of the same kind with LangGraph over three public
+scholarly APIs, and evaluate it on PaperFindingBench. Our agent reaches precision@10 of
+\todo{0.96} under an independent judge and recall \todo{0.50} of the benchmark's known relevant
+papers. Beyond Find Papers, we add a feature no current paper-finding agent offers: an estimate
+of how many relevant papers the result probably misses, used as a stopping rule. A first
+capture--recapture design fails for a structural reason we diagnose; a sampling-based estimator
+\todo{result}.
+\end{abstract}
+
+\section{Introduction}
+Finding all the papers relevant to a precise information need is a core research task.
+Keyword engines such as Google Scholar return many results but leave relevance judgment to the
+reader; LLM agents such as Asta Find Papers \citep{bragg2025astabench} and PaSa
+\citep{he2025pasa} read candidates and judge them. Neither tells the user how complete the
+result is. We (i) explain how Find Papers works, with evidence from its code, and compare it
+with Google Scholar (\S\ref{sec:observe}); (ii) build and evaluate a comparable agent
+(\S\ref{sec:agent}); and (iii) add recall estimation and an adaptive stopping rule
+(\S\ref{sec:recall}).
+
+\section{Observe and Compare}\label{sec:observe}
+\paragraph{How Find Papers works (from its code).}
+Ai2 released a frozen snapshot of Find Papers. We traced its control flow and record the
+facts that matter for design (file references in our repository notes):
+\begin{itemize}
+  \item \textbf{Fast mode is the default.} Broad queries run one pass: Semantic Scholar
+  snippet search (200 passages) and relevance search (50), snippet-based citation
+  expansion, a Cohere reranker, and an LLM judge on \emph{only the top 75} candidates. At most
+  75 papers can be returned.
+  \item \textbf{All retrieval is Semantic Scholar.} The ``dense'' index is the public
+  \texttt{snippet/search} endpoint. \textbf{``Computer Science'' is always added} to the
+  field-of-study filter, biasing every query towards CS.
+  \item \textbf{Query analysis} runs 11 parallel LLM calls (content, authors, venue, time,
+  recency, criteria, \dots); the criteria call returns weighted required criteria.
+  \item \textbf{Judging} labels each criterion \emph{perfect / somewhat / not} (3/1/0); a weighted
+  sum gives the score, and the final rank is about 85\% this judgment.
+  \item \textbf{Evidence quotes are fuzzy-matched and kept even when they do not match} the paper.
+  \item \textbf{Stopping} is by fixed caps (75 or 250 judgments) or a ``found enough perfect
+  papers'' short-circuit. \textbf{No estimate of completeness exists.}
+\end{itemize}
+
+\paragraph{Comparison with Google Scholar.}
+\todo{30 queries stratified by type (semantic, multi-constraint, metadata, navigational,
+recent); top-10 of each system pooled and judged; precision@10, unique relevant finds, time.
+Pending the saved result pages.}
+
+\paragraph{State of the art.}
+Paper search combines lexical retrieval \citep{robertson2009bm25}, dense retrieval
+\citep{karpukhin2020dpr}, rank fusion \citep{cormack2009rrf} and LLM reranking
+\citep{sun2023rankgpt}. Agentic systems interleave reasoning and tool use \citep{yao2023react}:
+PaperQA2 retrieves and reads full text \citep{skarlinski2024paperqa2}, PaSa trains a crawler
+and a selector with RL and follows citations \citep{he2025pasa}, and Find Papers combines query
+analysis, snippet search, citation expansion and per-criterion judging. Benchmarks include
+LitSearch \citep{ajith2024litsearch} and PaperFindingBench \citep{bragg2025astabench}. Google
+Scholar is broad but not reproducible enough for systematic reviews \citep{gusenbauer2020}.
+Estimating how much is missing is studied in technology-assisted review
+\citep{cormack2016tar,callaghan2020stopping} and with capture--recapture for systematic reviews
+\citep{lane2013capture,chao1987}, but not in paper-finding agents.
+
+\section{The Agent}\label{sec:agent}
+\paragraph{Design.} A LangGraph state machine:
+\emph{analyze} $\rightarrow$ \emph{search} $\rightarrow$ \emph{judge} $\rightarrow$
+[\emph{expand} $\rightarrow$ \emph{judge expansion}] $\rightarrow$ \emph{rank}. Each choice
+answers a finding above:
+\begin{itemize}
+  \item One LLM call writes weighted criteria and \emph{two kinds} of queries: short keyword
+  queries for keyword engines (a full sentence returns nothing there; we observed 0 results)
+  and sentence paraphrases for semantic engines.
+  \item Five searches per query family run in parallel across \textbf{three sources}
+  (Semantic Scholar search and snippets, OpenAlex keyword and semantic search, arXiv) with no
+  field filter, fused with reciprocal rank fusion \citep{cormack2009rrf}. A throttled source
+  degrades the result instead of failing it.
+  \item The judge labels each criterion as in Find Papers, but \textbf{every quote is verified}
+  against the paper text and dropped otherwise.
+  \item Citation expansion is seeded by papers judged highly relevant.
+\end{itemize}
+All API and LLM responses are cached, so the evaluation is reproducible and cheap to re-run.
+
+\paragraph{Evaluation.}
+\todo{Table: PaperFindingBench validation (40 semantic + 18 specific/metadata): known-paper
+recall, exact recall for specific/metadata, precision@10 (independent judge with the
+benchmark's own criteria), cost, latency; ablations (no expansion, no query variants).}
+
+\section{Knowing What Was Missed}\label{sec:recall}
+\paragraph{Need.} A researcher using any paper finder cannot tell whether 10 or 100 relevant
+papers remain. Find Papers stops at a fixed cap.
+
+\paragraph{Attempt 1: capture--recapture (negative result).}
+Treating search engines as independent ``captures'', the overlap of their relevant finds
+estimates the total (Chapman; Chao1 over individual searches \citep{chao1987}). On real runs it
+reported $\approx$100\% recall where measured recall was $\approx$60\%. The cause is
+structural: only the top of the fused ranking is judged, and that top consists of papers
+several searches agree on, so no judged relevant paper was found by a single search
+($f_1{=}0$). Any overlap-based estimator then sees no evidence of missing papers.
+
+\paragraph{Method: estimate from a random judged sample.}
+After judging the top $N$, the agent judges a uniform random sample of $s$ remaining
+candidates, as in technology-assisted review \citep{cormack2016tar,callaghan2020stopping}. With
+$h$ hits and $U$ unsampled candidates, the remaining relevant papers are estimated as
+$\hat R = \frac{h+0.5}{s+1}\,U$ (Jeffreys prior, so an empty sample is not proof of
+completeness), and recall as $F/(F+\hat R)$ for $F$ papers found. A LangGraph conditional edge
+uses it as a stopping rule: citation expansion runs only while estimated recall is below a
+target.
+
+\paragraph{Evaluation.} \todo{calibration figure and stopping-rule table.}
+
+\section{Use of AI Tools}
+\todo{How AI tools were used, and what was checked by hand.}
+
+\section{Limitations}
+\todo{}
+
+\small
+\bibliographystyle{plainnat}
+\bibliography{references}
+\end{document}

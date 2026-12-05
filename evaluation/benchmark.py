@@ -1,6 +1,6 @@
 """Run the agent on PaperFindingBench (AstaBench) and score it.
 
-    python -m evaluation.benchmark --split validation --limit 40 --name full
+    python -m evaluation.benchmark --split validation --limit 40 --name full   (40 per type)
     python -m evaluation.benchmark --split validation --limit 40 --name no_expansion --no-expansion
 
 Scoring, per query type:
@@ -134,8 +134,20 @@ async def bench_relevance(llm: LLM, item: dict[str, Any], paper: Paper) -> float
 # --- run -------------------------------------------------------------------------------------
 
 
+def select(items: list[dict[str, Any]], limit_per_type: int) -> list[dict[str, Any]]:
+    """The first `limit_per_type` queries of each type (semantic, specific, metadata)."""
+    counts: dict[str, int] = {}
+    chosen = []
+    for item in items:
+        qtype = item["input"]["query_id"].rsplit("_", 1)[0]
+        if counts.get(qtype, 0) < limit_per_type:
+            counts[qtype] = counts.get(qtype, 0) + 1
+            chosen.append(item)
+    return chosen
+
+
 async def run(split: str, limit: int, name: str, config: AgentConfig, concurrency: int) -> Path:
-    items = load_split(split)[:limit]
+    items = select(load_split(split), limit)
     OUT_DIR.mkdir(exist_ok=True)
     out_path = OUT_DIR / f"{split}_{name}.jsonl"
     async with open_agent() as (agent, deps):
@@ -257,7 +269,7 @@ def print_summary(
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m evaluation.benchmark")
     parser.add_argument("--split", default="validation", choices=["validation", "test"])
-    parser.add_argument("--limit", type=int, default=40)
+    parser.add_argument("--limit", type=int, default=40, help="queries per type")
     parser.add_argument("--name", default="full")
     parser.add_argument("--concurrency", type=int, default=3)
     parser.add_argument("--no-expansion", action="store_true")
