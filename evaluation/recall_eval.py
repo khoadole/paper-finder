@@ -11,6 +11,8 @@ Uses a finished benchmark run (no new LLM calls):
    citation-following did. For each target t, the adaptive policy keeps the first round when
    its estimated recall >= t, else also expands. Measured recall and expansion judging calls
    are compared with always and never expanding.
+3. Yield. Known-paper sets are small, so the rule is also scored on every query by the
+   relevant papers that only expansion found, against the judging calls it spent.
 """
 
 import argparse
@@ -43,6 +45,10 @@ def expansion_calls(trace: list[str]) -> int:
         if m:
             return int(m.group(1))
     return 0
+
+
+def expansion_finds(results: list[dict[str, Any]]) -> int:
+    return sum(1 for r in results if not any(t.startswith(SEARCH_PREFIXES) for t in r["found_by"]))
 
 
 def main() -> None:
@@ -134,6 +140,22 @@ def main() -> None:
         print(
             f"  {name:13s} recall {rec:.3f}  expansion judging calls {calls:4d}  "
             f"saved {1 - calls / always_calls:5.1%}"
+        )
+
+    print("\nYield on all queries (relevant papers found only by citation expansion)")
+    runs = [
+        (r["estimate_first"]["recall"], expansion_calls(r["trace"]), expansion_finds(r["results"]))
+        for r in rows
+    ]
+    calls_all = sum(c for _, c, _ in runs) or 1
+    finds_all = sum(f for _, _, f in runs) or 1
+    print(f"  always expand: {finds_all} finds from {calls_all} judging calls")
+    for t in (0.3, *TARGETS):
+        stopped = [(c, f) for e, c, f in runs if e >= t]
+        calls, finds = sum(c for c, _ in stopped), sum(f for _, f in stopped)
+        print(
+            f"  adaptive@{t}: stops on {len(stopped):2d}/{len(runs)} queries, saves "
+            f"{calls / calls_all:5.1%} of calls, loses {finds / finds_all:5.1%} of expansion finds"
         )
 
     FIG_DIR.mkdir(parents=True, exist_ok=True)
