@@ -7,7 +7,7 @@
 \setlist{nosep,leftmargin=*}
 \newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
 
-\title{\vspace{-1.5em}PaperFinder: A Paper-Finding Agent that Knows What It Missed}
+\title{\vspace{-1.5em}PaperFinder: A Paper-Finding Agent that Estimates What It Missed}
 \author{Do Le Khoa}
 \date{}
 
@@ -15,14 +15,16 @@
 \maketitle
 
 \begin{abstract}
-We study Ai2 Asta's \emph{Find Papers} from its open-source snapshot and through a side-by-side
-comparison with Google Scholar, build an agent of the same kind with LangGraph over three public
-scholarly APIs, and evaluate it on PaperFindingBench. Our agent reaches precision@10 of
-\todo{0.96} under an independent judge and recall \todo{0.50} of the benchmark's known relevant
-papers. Beyond Find Papers, we add a feature no current paper-finding agent offers: an estimate
-of how many relevant papers the result probably misses, used as a stopping rule. A first
-capture--recapture design fails for a structural reason we diagnose; a sampling-based estimator
-\todo{result}.
+We study Ai2 Asta's \emph{Find Papers} from its open-source snapshot and against Google Scholar,
+build an agent of the same kind with LangGraph over three public scholarly APIs, and evaluate it
+on the PaperFindingBench validation split. Under a criteria-based LLM judge, 96\% of its top-10
+results on semantic queries are relevant; it recovers 47\% of the benchmark's known relevant
+papers on semantic queries, 77\% on navigational queries and 26\% on metadata queries, at about
+\$0.016 per query. Beyond Find Papers, we add an estimate of how many relevant papers the result
+probably misses, and use it as a stopping rule for citation expansion. A first capture--recapture
+design fails for a structural reason we diagnose. A sampling-based estimator is conservative
+(estimated 0.42 vs.\ measured 0.77 recall within the retrieved pool, $r{=}0.43$) and lets the
+agent skip a quarter of its expansion work for 13\% of what expansion finds.
 \end{abstract}
 
 \section{Introduction}
@@ -33,33 +35,41 @@ reader; LLM agents such as Asta Find Papers \citep{bragg2025astabench} and PaSa
 result is. We (i) explain how Find Papers works, with evidence from its code, and compare it
 with Google Scholar (\S\ref{sec:observe}); (ii) build and evaluate a comparable agent
 (\S\ref{sec:agent}); and (iii) add recall estimation and an adaptive stopping rule
-(\S\ref{sec:recall}).
+(\S\ref{sec:recall}). Code: \url{https://github.com/khoadole/paper-finder}.
 
 \section{Observe and Compare}\label{sec:observe}
 \paragraph{How Find Papers works (from its code).}
-Ai2 released a frozen snapshot of Find Papers. We traced its control flow and record the
-facts that matter for design (file references in our repository notes):
+Ai2 released a frozen snapshot of Find Papers (\texttt{allenai/asta-paper-finder}). We traced
+its control flow; file names below are in that repository.
 \begin{itemize}
-  \item \textbf{Fast mode is the default.} Broad queries run one pass: Semantic Scholar
-  snippet search (200 passages) and relevance search (50), snippet-based citation
-  expansion, a Cohere reranker, and an LLM judge on \emph{only the top 75} candidates. At most
-  75 papers can be returned.
-  \item \textbf{All retrieval is Semantic Scholar.} The ``dense'' index is the public
-  \texttt{snippet/search} endpoint. \textbf{``Computer Science'' is always added} to the
-  field-of-study filter, biasing every query towards CS.
+  \item \textbf{Fast mode is the default} (\texttt{paper\_finder\_agent.py}). Broad queries run
+  one pass: Semantic Scholar snippet search and relevance search, snippet-based citation
+  expansion, a Cohere reranker, and an LLM judge on \emph{only the top 75} candidates
+  (\texttt{config.extra.fast\_mode.toml}). At most 75 papers can be returned.
+  \item \textbf{All retrieval is Semantic Scholar} \citep{kinney2023s2}. The ``dense'' index is
+  the public \texttt{snippet/search} endpoint (\texttt{dense/vespa.py}). \textbf{``Computer
+  Science'' is always added} to the field-of-study filter (\texttt{domain\_utils.py}), biasing
+  every query towards CS.
   \item \textbf{Query analysis} runs 11 parallel LLM calls (content, authors, venue, time,
   recency, criteria, \dots); the criteria call returns weighted required criteria.
-  \item \textbf{Judging} labels each criterion \emph{perfect / somewhat / not} (3/1/0); a weighted
-  sum gives the score, and the final rank is about 85\% this judgment.
-  \item \textbf{Evidence quotes are fuzzy-matched and kept even when they do not match} the paper.
+  \item \textbf{Judging} labels each criterion \emph{perfect / somewhat / not} (3/1/0;
+  \texttt{relevance.py}); a weighted sum gives the score, and the final rank is about 85\% this
+  judgment (\texttt{sorting.py}).
+  \item \textbf{Evidence quotes are fuzzy-matched and kept even when they do not match} the
+  paper (\texttt{relevant\_snippets.py}).
   \item \textbf{Stopping} is by fixed caps (75 or 250 judgments) or a ``found enough perfect
   papers'' short-circuit. \textbf{No estimate of completeness exists.}
 \end{itemize}
 
 \paragraph{Comparison with Google Scholar.}
-\todo{30 queries stratified by type (semantic, multi-constraint, metadata, navigational,
-recent); top-10 of each system pooled and judged; precision@10, unique relevant finds, time.
-Pending the saved result pages.}
+We wrote 30 queries stratified by type (semantic, multi-constraint, metadata, navigational,
+recent), ran each on Google Scholar, Find Papers and our agent, and pooled the top-10 results
+of the three systems for judging with the same criteria-based judge.
+\todo{results: precision@10, unique relevant finds and time to results per system. Pending the
+saved result pages.}
+By construction the systems differ in what the user must do: Scholar ranks by text match and
+citations and leaves every relevance decision to the reader; Find Papers returns a judged,
+explained list of at most 75 papers, all retrieved from Semantic Scholar with a CS bias.
 
 \paragraph{State of the art.}
 Paper search combines lexical retrieval \citep{robertson2009bm25}, dense retrieval
@@ -68,35 +78,102 @@ Paper search combines lexical retrieval \citep{robertson2009bm25}, dense retriev
 PaperQA2 retrieves and reads full text \citep{skarlinski2024paperqa2}, PaSa trains a crawler
 and a selector with RL and follows citations \citep{he2025pasa}, and Find Papers combines query
 analysis, snippet search, citation expansion and per-criterion judging. Benchmarks include
-LitSearch \citep{ajith2024litsearch} and PaperFindingBench \citep{bragg2025astabench}. Google
-Scholar is broad but not reproducible enough for systematic reviews \citep{gusenbauer2020}.
-Estimating how much is missing is studied in technology-assisted review
-\citep{cormack2016tar,callaghan2020stopping} and with capture--recapture for systematic reviews
-\citep{lane2013capture,chao1987}, but not in paper-finding agents.
+LitSearch \citep{ajith2024litsearch} and PaperFindingBench \citep{bragg2025astabench}, on which
+Find Papers scores 39.7 against 26.4 for the best general ReAct agent. Google Scholar is broad
+but not reproducible enough for systematic reviews \citep{gusenbauer2020}. Estimating how much
+is missing is studied in technology-assisted review \citep{cormack2016tar,callaghan2020stopping}
+and with capture--recapture for systematic reviews \citep{lane2013capture,chao1987}, but not in
+paper-finding agents.
 
 \section{The Agent}\label{sec:agent}
 \paragraph{Design.} A LangGraph state machine:
 \emph{analyze} $\rightarrow$ \emph{search} $\rightarrow$ \emph{judge} $\rightarrow$
-[\emph{expand} $\rightarrow$ \emph{judge expansion}] $\rightarrow$ \emph{rank}. Each choice
-answers a finding above:
+[\emph{expand} $\rightarrow$ \emph{judge expansion}] $\rightarrow$ \emph{rank}, with a separate
+\emph{metadata search} route. Each choice answers a finding above:
 \begin{itemize}
-  \item One LLM call writes weighted criteria and \emph{two kinds} of queries: short keyword
-  queries for keyword engines (a full sentence returns nothing there; we observed 0 results)
-  and sentence paraphrases for semantic engines.
-  \item Five searches per query family run in parallel across \textbf{three sources}
-  (Semantic Scholar search and snippets, OpenAlex keyword and semantic search, arXiv) with no
-  field filter, fused with reciprocal rank fusion \citep{cormack2009rrf}. A throttled source
-  degrades the result instead of failing it.
-  \item The judge labels each criterion as in Find Papers, but \textbf{every quote is verified}
-  against the paper text and dropped otherwise.
-  \item Citation expansion is seeded by papers judged highly relevant.
+  \item One LLM call (Gemini 3.5 Flash-Lite, structured output) classifies the query as
+  semantic, specific or metadata, and writes weighted criteria and \emph{two kinds} of queries:
+  short keyword queries for keyword engines (a full sentence returns nothing there; we observed
+  0 results) and sentence paraphrases for semantic engines.
+  \item Each keyword query runs on Semantic Scholar, OpenAlex \citep{priem2022openalex} and
+  arXiv, and each paraphrase on Semantic Scholar snippets and OpenAlex semantic search: about
+  11 searches per query, in parallel and with no field filter, fused with reciprocal rank
+  fusion \citep{cormack2009rrf}. A throttled source degrades the result instead of failing it.
+  \item The judge reads the top 30 candidates and labels each criterion as in Find Papers, but
+  \textbf{every evidence quote is verified} against the paper text and dropped otherwise
+  (5\% of quotes were dropped).
+  \item Citation expansion follows the references and citations of up to 5 papers judged
+  highly relevant, and judges the 15 best new candidates.
+  \item Metadata queries (authors, venues, years, ``cites X'') are planned into exact OpenAlex
+  filters instead of being searched as text.
 \end{itemize}
 All API and LLM responses are cached, so the evaluation is reproducible and cheap to re-run.
+The agent runs as a CLI and as a FastAPI service that streams each step to a web page.
 
 \paragraph{Evaluation.}
-\todo{Table: PaperFindingBench validation (40 semantic + 18 specific/metadata): known-paper
-recall, exact recall for specific/metadata, precision@10 (independent judge with the
-benchmark's own criteria), cost, latency; ablations (no expansion, no query variants).}
+We use the first 40 semantic, 10 specific (navigational) and 8 metadata queries of the
+PaperFindingBench validation split. Specific and metadata queries have complete gold sets, so
+we report exact recall. Semantic queries have only a few known relevant papers (9 of the 40
+have any), so we report recall of those, and precision@10 under a separate LLM judge prompt
+that applies the benchmark's own weighted criteria. That judge uses the same Gemini model as
+the agent and was not validated against human labels.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Validation queries & Full & No expansion \\
+\midrule
+Specific: recall (n=10) & 0.77 & 0.77 \\
+Metadata: recall (n=8) & 0.26 & 0.26 \\
+Semantic: known-paper recall (n=9) & 0.47 & 0.47 \\
+Semantic: known-paper recall@10 & 0.44 & 0.46 \\
+Semantic: precision@10 (n=40) & 0.96 & 0.97 \\
+Semantic: relevant papers returned & 1{,}102 & 890 \\
+\midrule
+Cost per query (cold cache) & \$0.016 & --- \\
+Median latency (cold cache) & 124\,s & --- \\
+\bottomrule
+\end{tabular}
+\caption{PaperFindingBench validation results. Cost and latency are from the first, uncached
+run on the 40 semantic queries.}
+\label{tab:eval}
+\end{table}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Source & Found & Only source \\
+\midrule
+OpenAlex keyword & 57.0\% & 2.9\% \\
+Semantic Scholar keyword & 51.2\% & 3.7\% \\
+Semantic Scholar snippets & 34.0\% & 2.3\% \\
+arXiv & 32.0\% & 0.7\% \\
+OpenAlex semantic & 30.4\% & 3.2\% \\
+Citation expansion & 19.2\% & 19.2\% \\
+\bottomrule
+\end{tabular}
+\caption{Which source found the 1{,}102 relevant papers returned on semantic queries.}
+\label{tab:sources}
+\end{table}
+
+Table~\ref{tab:eval} shows the results. Precision is high: nearly every top-10 paper satisfies
+the benchmark's criteria. Recall of the known papers is moderate, and most misses were never
+retrieved by any search (\S\ref{sec:recall}). Planning metadata queries into exact filters
+raised metadata recall from 0.08 (searching them as text) to 0.26; the rest fail on conditions
+OpenAlex cannot express and on venue names given as acronyms. Citation expansion adds 24\% more
+relevant papers by the agent's own judge but no additional known paper, so on this benchmark
+its value is coverage the gold sets cannot see. Table~\ref{tab:sources} shows the sources are
+complementary: no keyword or semantic source finds more than 57\% of the relevant papers, and
+each contributes a few that no other finds. (Expansion's ``only source'' share is high by
+construction, since it only considers papers not already seen.)
+
+For reference, AstaBench reports Find Papers at $39.7 \pm 3.1$ on the \emph{test} split at
+\$0.063 per query \citep{bragg2025astabench}. That score uses F1 for navigational and metadata
+queries and, for semantic queries, the harmonic mean of nDCG and recall against an estimated
+result-set size, with its own LLM judge on every returned paper. Our numbers are not on that
+scale; running the official scorer was beyond our LLM budget.
 
 \section{Knowing What Was Missed}\label{sec:recall}
 \paragraph{Need.} A researcher using any paper finder cannot tell whether 10 or 100 relevant
@@ -111,21 +188,79 @@ several searches agree on, so no judged relevant paper was found by a single sea
 ($f_1{=}0$). Any overlap-based estimator then sees no evidence of missing papers.
 
 \paragraph{Method: estimate from a random judged sample.}
-After judging the top $N$, the agent judges a uniform random sample of $s$ remaining
+After judging the top $N$, the agent judges a uniform random sample of $s{=}8$ remaining
 candidates, as in technology-assisted review \citep{cormack2016tar,callaghan2020stopping}. With
 $h$ hits and $U$ unsampled candidates, the remaining relevant papers are estimated as
 $\hat R = \frac{h+0.5}{s+1}\,U$ (Jeffreys prior, so an empty sample is not proof of
-completeness), and recall as $F/(F+\hat R)$ for $F$ papers found. A LangGraph conditional edge
-uses it as a stopping rule: citation expansion runs only while estimated recall is below a
-target.
+completeness), and recall as $F/(F+\hat R)$ for $F$ papers found. The user sees it as, e.g.,
+``a random sample of 8 unjudged candidates had 2 relevant, so about 74 more remain among 266:
+estimated recall 28\%''. A LangGraph conditional edge uses it as a stopping rule: citation
+expansion runs only while estimated recall is below a target.
 
-\paragraph{Evaluation.} \todo{calibration figure and stopping-rule table.}
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\columnwidth]{figures/recall_calibration.pdf}
+\caption{Estimated recall vs.\ measured recall of the benchmark's known papers, per query.}
+\label{fig:calibration}
+\end{figure}
+
+\paragraph{Evaluation.}
+\emph{Calibration.} On the 20 queries with known papers and an estimate (Fig.~\ref{fig:calibration}),
+mean estimated recall is 0.45 against 0.60 measured ($r{=}0.28$). Of the 45 known papers, 17 were
+found, 10 were retrieved but never judged, and 18 were never retrieved by any search. Only the
+middle group is within the estimator's scope. Restricted to the retrieved pool (19 queries), it
+is conservative: 0.42 estimated against 0.77 measured ($r{=}0.43$), at or below the measured
+value on 15 of 19 queries. Part of this gap is expected, because benchmark gold papers are easier
+to find than the average relevant paper.
+
+\emph{Stopping rule.} Known-paper recall is 0.60 whether the agent always or never expands, so
+we score the rule on all 51 queries by the relevant papers only expansion found (215, from 636
+judging calls). Because the estimate is conservative, high targets almost never stop.
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Target & Stops on & Calls saved & Finds lost \\
+\midrule
+0.3 & 15/51 & 24.5\% & 13.0\% \\
+0.5, 0.6 & 6/51 & 3.3\% & 0.0\% \\
+0.7--0.9 & 5/51 & 0.9\% & 0.0\% \\
+\bottomrule
+\end{tabular}
+\caption{Adaptive stopping vs.\ always expanding.}
+\label{tab:stopping}
+\end{table}
+At a target of 0.3 the agent skips a quarter of its expansion work and loses 13\% of what
+expansion finds (Table~\ref{tab:stopping}). The estimate is most useful as a conservative,
+explained signal to the user; as a stopping rule its savings on this benchmark are modest.
 
 \section{Use of AI Tools}
-\todo{How AI tools were used, and what was checked by hand.}
+Claude Code (Anthropic) was used as a coding and writing assistant: it drafted code, analysis
+scripts and parts of this report, and helped trace the Find Papers snapshot. Its output was
+checked by tests (21 unit tests, strict type checking and linting), by re-running every number
+in this report from the saved run files, by checking every code fact about Find Papers against
+the cited file, and by looking up every reference in OpenAlex or arXiv. The capture--recapture
+failure and the lost agent-trace bug (only the last step was kept, which invalidated a first
+stopping-rule analysis) were found by checking results against measurements.
+Gemini 3.5 Flash-Lite is the agent's LLM and the evaluation judge.
+\todo{Author: confirm or edit this section, and add what you decided and checked yourself.}
 
 \section{Limitations}
-\todo{}
+\begin{itemize}
+  \item \textbf{Small evaluation.} 58 validation queries; only 9 semantic queries have known
+  papers, so semantic recall rests on few papers. No test-split run, for budget reasons.
+  \item \textbf{LLM judge.} Precision uses a Gemini judge with the benchmark's criteria, not
+  human labels, and the same model family as the agent.
+  \item \textbf{Not the official metric}, and no corpus cutoff: our tools search live indexes,
+  while AstaBench fixes its corpus at June 2025.
+  \item \textbf{Semantic Scholar throttling.} Even with a key, many calls were rate-limited;
+  results depend on which sources answered, which is why everything is cached.
+  \item \textbf{Metadata queries} fail on conditions OpenAlex filters cannot express and on venue
+  acronyms.
+  \item \textbf{The estimator} only sees the retrieved candidate pool, uses a sample of 8, and
+  was calibrated on 20 queries.
+  \item \textbf{CS-heavy queries.} PaperFindingBench is mostly computer science.
+\end{itemize}
 
 \small
 \bibliographystyle{plainnat}
