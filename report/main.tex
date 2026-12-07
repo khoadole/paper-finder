@@ -15,7 +15,7 @@
 \maketitle
 
 \begin{abstract}
-We study Ai2 Asta's \emph{Find Papers} from its open-source snapshot and against Google Scholar,
+We study Ai2 Asta's \emph{Find Papers} from its open-source snapshot and contrast it with Google Scholar,
 build an agent of the same kind with LangGraph over three public scholarly APIs, and evaluate it
 on the PaperFindingBench validation split. Under a criteria-based LLM judge, 96\% of its top-10
 results on semantic queries are relevant; it recovers 47\% of the benchmark's known relevant
@@ -32,7 +32,7 @@ Finding all the papers relevant to a precise information need is a core research
 Keyword engines such as Google Scholar return many results but leave relevance judgment to the
 reader; LLM agents such as Asta Find Papers \citep{bragg2025astabench} and PaSa
 \citep{he2025pasa} read candidates and judge them. Neither tells the user how complete the
-result is. We (i) explain how Find Papers works, with evidence from its code, and compare it
+result is. We (i) explain how Find Papers works, with evidence from its code, and contrast it
 with Google Scholar (\S\ref{sec:observe}); (ii) build and evaluate a comparable agent
 (\S\ref{sec:agent}); and (iii) add recall estimation and an adaptive stopping rule
 (\S\ref{sec:recall}). Code: \url{https://github.com/khoadole/paper-finder}.
@@ -62,14 +62,14 @@ its control flow; file names below are in that repository.
 \end{itemize}
 
 \paragraph{Comparison with Google Scholar.}
-We wrote 30 queries stratified by type (semantic, multi-constraint, metadata, navigational,
-recent), ran each on Google Scholar, Find Papers and our agent, and pooled the top-10 results
-of the three systems for judging with the same criteria-based judge.
-\todo{results: precision@10, unique relevant finds and time to results per system. Pending the
-saved result pages.}
-By construction the systems differ in what the user must do: Scholar ranks by text match and
-citations and leaves every relevance decision to the reader; Find Papers returns a judged,
-explained list of at most 75 papers, all retrieved from Semantic Scholar with a CS bias.
+We prepared 30 queries stratified by type (semantic, multi-constraint, metadata, navigational,
+recent) and a protocol: run each on Google Scholar, Find Papers and our agent, pool the top-10
+results and judge them with the same criteria-based judge. We did not execute it in time, so
+the contrast here is qualitative, from the systems' design. Scholar ranks by text match and
+citations and leaves every relevance decision to the reader; it is broad but not reproducible
+enough for systematic search \citep{gusenbauer2020}. Find Papers returns a judged, explained
+list of at most 75 papers in fast mode, all retrieved from Semantic Scholar with a CS bias.
+Neither reports how complete its result is.
 
 \paragraph{State of the art.}
 Paper search combines lexical retrieval \citep{robertson2009bm25}, dense retrieval
@@ -259,6 +259,9 @@ Gemini 3.5 Flash-Lite is the agent's LLM and the evaluation judge.
   acronyms.
   \item \textbf{The estimator} only sees the retrieved candidate pool, uses a sample of 8, and
   was calibrated on 20 queries.
+  \item \textbf{No measured comparison with Google Scholar or Find Papers.} The three-system
+  protocol (\S\ref{sec:observe}) was prepared but not run, and Find Papers' published score uses
+  a different metric and split.
   \item \textbf{CS-heavy queries.} PaperFindingBench is mostly computer science.
 \end{itemize}
 
